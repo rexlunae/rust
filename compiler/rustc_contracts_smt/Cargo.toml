@@ -1,0 +1,14 @@
+[package]
+name = "rustc_contracts_smt"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+oxiz-core = { version = "=0.3.4", default-features = false, features = ["std"] }
+oxiz-solver = { version = "=0.3.4", default-features = false, features = ["std"] }
+rustc_abi = { path = "../rustc_abi" }
+rustc_data_structures = { path = "../rustc_data_structures" }
+rustc_hir = { path = "../rustc_hir" }
+rustc_middle = { path = "../rustc_middle" }
+rustc_session = { path = "../rustc_session" }
+rustc_span = { path = "../rustc_span" }

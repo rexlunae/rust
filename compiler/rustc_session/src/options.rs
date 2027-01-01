@@ -3136,6 +3136,10 @@ written to standard error output)"),
     #[rustc_lint_opt_deny_field_access("use `Session::verify_llvm_ir` instead of this field")]
     verify_llvm_ir: bool = (false, parse_bool, [TRACKED],
         "verify LLVM IR (default: no)"),
+    verify_contracts: bool = (false, parse_bool, [TRACKED],
+        "verify #[core::contracts::requires/ensures] with in-tree pure-Rust oxiz SMT solver (default: no)"),
+    elide_proven_checks: bool = (false, parse_bool, [TRACKED],
+        "elide MIR overflow/bounds Assert checks proven unreachable by -Z verify-contracts (default: no)"),
     virtual_function_elimination: bool = (false, parse_bool, [TRACKED],
         "enables dead virtual function elimination optimization. \
         Requires `-Clto[=[fat,yes]]`"),

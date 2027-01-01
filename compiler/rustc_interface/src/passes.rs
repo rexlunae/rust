@@ -1293,6 +1293,19 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
             });
         });
     }
+
+    if tcx.sess.opts.unstable_opts.verify_contracts {
+        sess.time("verify_contracts_smt", || {
+            tcx.par_hir_body_owners(|def_id| {
+                if !tcx.is_trivial_const(def_id)
+                    && !tcx.is_intrinsic_that_must_be_overridden(def_id)
+                    && tcx.def_kind(def_id) == rustc_hir::def::DefKind::Fn
+                {
+                    tcx.ensure_ok().optimized_mir(def_id);
+                }
+            });
+        });
+    }
 }
 
 /// Runs the codegen backend, after which the AST and analysis can
