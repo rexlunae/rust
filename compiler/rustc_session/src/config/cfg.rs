@@ -358,6 +358,12 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
         ins_none!(cfg);
     }
 
+    if sess.opts.unstable_opts.verify_contracts {
+        #[allow(rustc::symbol_intern_string_literal)]
+        let cfg = Symbol::intern("verify_contracts");
+        ins_none!(cfg);
+    }
+
     ret
 }
 
@@ -535,6 +541,9 @@ impl CheckCfg {
         #[allow(rustc::symbol_intern_string_literal)]
         let check_capabilities = Symbol::intern("check_capabilities");
         ins!(check_capabilities, no_values);
+        #[allow(rustc::symbol_intern_string_literal)]
+        let verify_contracts = Symbol::intern("verify_contracts");
+        ins!(verify_contracts, no_values);
 
         ins!(sym::unix, no_values);
         ins!(sym::windows, no_values);
