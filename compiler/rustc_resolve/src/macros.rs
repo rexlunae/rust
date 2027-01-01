@@ -140,6 +140,14 @@ pub(crate) fn registered_attr_tools(tcx: TyCtxt<'_>, (): ()) -> RegisteredTools 
     registered_tools.extend(PREDEFINED_TOOLS.iter().cloned().map(|n| {
         (Ident::with_dummy_span(n), ToolOptions { reflectiveness: Reflectiveness::NonReflective })
     }));
+    if tcx.sess.opts.unstable_opts.check_capabilities {
+        #[allow(rustc::symbol_intern_string_literal)]
+        let cap_sym = rustc_span::Symbol::intern("cap");
+        registered_tools.insert(
+            Ident::with_dummy_span(cap_sym),
+            ToolOptions { reflectiveness: Reflectiveness::NonReflective },
+        );
+    }
     registered_tools
 }
 

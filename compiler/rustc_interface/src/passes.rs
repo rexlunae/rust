@@ -1306,6 +1306,12 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
             });
         });
     }
+
+    if tcx.sess.opts.unstable_opts.check_capabilities {
+        sess.time("check_capabilities", || {
+            rustc_mir_transform::capability_check::check_crate_capabilities(tcx);
+        });
+    }
 }
 
 /// Runs the codegen backend, after which the AST and analysis can

@@ -41,6 +41,7 @@ use pass_manager::{self as pm, Lint, MirLint, MirPass, PassCtx, PassPolicy, With
 
 mod body_is_nounwind;
 mod canonicalization;
+pub mod capability_check;
 mod check_pointers;
 mod cost_checker;
 mod cross_crate_inline;
