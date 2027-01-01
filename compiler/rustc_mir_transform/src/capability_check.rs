@@ -1,9 +1,10 @@
 //! In-tree MIR static capability/effect checker (EXP-02).
 //!
-//! Strictly opt-in via `-Z check-capabilities`. Users annotate items or modules
-//! with stock-Rust-compatible tool attributes:
-//! - `#[cfg_attr(rustc_lab_caps, cap::needs(Fs, Net, Clock, Env, Process, Random, Unsafe))]`
-//! - `#[cfg_attr(rustc_lab_caps, cap::forbid_ambient_effects)]`
+//! Strictly opt-in via `-Z check-capabilities` (which automatically sets
+//! `cfg(check_capabilities)`). Users annotate items or modules with
+//! stock-Rust-compatible tool attributes:
+//! - `#[cfg_attr(check_capabilities, cap::needs(Fs, Net, Clock, Env, Process, Random, Unsafe))]`
+//! - `#[cfg_attr(check_capabilities, cap::forbid_ambient_effects)]`
 //!
 //! Because this pass runs directly inside `rustc` over already-lowered MIR,
 //! there is zero duplicate frontend/parse/typecheck invocation and zero JSON
