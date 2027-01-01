@@ -751,6 +751,18 @@ pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'
             // Has to be done before inlining, otherwise actual call will be almost always inlined.
             // Also simple, so can just do first.
             &lower_slice_len::LowerSliceLenCalls,
+        ],
+        None,
+    );
+
+    if tcx.sess.opts.unstable_opts.verify_contracts {
+        rustc_contracts_smt::verify_and_elide(tcx, body);
+    }
+
+    pm::run_passes(
+        tcx,
+        body,
+        &[
             // Perform instsimplify before inline to eliminate some trivial calls (like clone
             // shims).
             &instsimplify::InstSimplify::BeforeInline,
