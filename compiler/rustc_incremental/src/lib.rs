@@ -8,6 +8,7 @@
 
 mod assert_dep_graph;
 mod diagnostics;
+pub mod item_index;
 mod persist;
 
 pub use persist::{

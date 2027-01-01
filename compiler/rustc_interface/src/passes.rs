@@ -1312,6 +1312,12 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
             rustc_mir_transform::capability_check::check_crate_capabilities(tcx);
         });
     }
+
+    if let Some(ref path) = tcx.sess.opts.unstable_opts.emit_dep_index {
+        sess.time("emit_dep_index", || {
+            rustc_incremental::item_index::emit_dep_index(tcx, path);
+        });
+    }
 }
 
 /// Runs the codegen backend, after which the AST and analysis can

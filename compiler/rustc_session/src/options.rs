@@ -3142,6 +3142,8 @@ written to standard error output)"),
         "elide MIR overflow/bounds Assert checks proven unreachable by -Z verify-contracts (default: no)"),
     check_capabilities: bool = (false, parse_bool, [TRACKED],
         "enable in-tree MIR static capability/effect checking for #[cap::needs(...)] and #[cap::forbid_ambient_effects] (default: no)"),
+    emit_dep_index: Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED_NO_CRATE_HASH],
+        "emit a deterministic per-DefId content/dependency index JSON during compilation (default: none)"),
     virtual_function_elimination: bool = (false, parse_bool, [TRACKED],
         "enables dead virtual function elimination optimization. \
         Requires `-Clto[=[fat,yes]]`"),
