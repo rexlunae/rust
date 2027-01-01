@@ -17,6 +17,7 @@ use std::path::Path;
 use rustc_attr_ir::find_attr;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
+use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{
     AggregateKind, Body, Const, ConstValue, Operand, Rvalue, StatementKind, TerminatorKind,
 };
@@ -179,23 +180,23 @@ fn hash_body<'tcx>(
                     match rvalue {
                         Rvalue::Use(op, _) => {
                             h.write_u8(10);
-                            hash_operand(op, h);
+                            hash_operand(tcx, op, h);
                         }
                         Rvalue::BinaryOp(op, ops) => {
                             h.write_u8(11);
                             h.write_str(&format!("{op:?}"));
-                            hash_operand(&ops.0, h);
-                            hash_operand(&ops.1, h);
+                            hash_operand(tcx, &ops.0, h);
+                            hash_operand(tcx, &ops.1, h);
                         }
                         Rvalue::UnaryOp(op, operand) => {
                             h.write_u8(12);
                             h.write_str(&format!("{op:?}"));
-                            hash_operand(operand, h);
+                            hash_operand(tcx, operand, h);
                         }
                         Rvalue::Cast(kind, operand, ty) => {
                             h.write_u8(13);
                             h.write_str(&format!("{kind:?}:{ty}"));
-                            hash_operand(operand, h);
+                            hash_operand(tcx, operand, h);
                         }
                         Rvalue::Aggregate(kind, ops) => {
                             h.write_u8(14);
@@ -208,7 +209,7 @@ fn hash_body<'tcx>(
                             }
                             h.write_u64(ops.len() as u64);
                             for op in ops.iter() {
-                                hash_operand(op, h);
+                                hash_operand(tcx, op, h);
                             }
                         }
                         Rvalue::Ref(_, bk, p) => {
@@ -249,7 +250,7 @@ fn hash_body<'tcx>(
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 h.write_u8(31);
-                hash_operand(discr, h);
+                hash_operand(tcx, discr, h);
                 for (val, tgt) in targets.iter() {
                     h.write_u64(val as u64);
                     h.write_u64((val >> 64) as u64);
@@ -266,7 +267,7 @@ fn hash_body<'tcx>(
                 ..
             } => {
                 h.write_u8(34);
-                hash_operand(cond, h);
+                hash_operand(tcx, cond, h);
                 h.write_u8(u8::from(*expected));
                 h.write_u64(target.as_u32() as u64);
             }
@@ -322,7 +323,7 @@ fn hash_body<'tcx>(
                     }
                 }
                 for arg in args {
-                    hash_operand(&arg.node, h);
+                    hash_operand(tcx, &arg.node, h);
                 }
                 h.write_u64(destination.local.as_u32() as u64);
                 h.write_u64(target.map_or(u64::MAX, |t| t.as_u32() as u64));
@@ -347,7 +348,43 @@ fn hash_body<'tcx>(
     }
 }
 
-fn hash_operand(op: &Operand<'_>, h: &mut Hasher128) {
+fn hash_global_alloc<'tcx>(tcx: TyCtxt<'tcx>, alloc_id: rustc_middle::mir::interpret::AllocId, offset: usize, len: Option<usize>, h: &mut Hasher128) {
+    match tcx.try_get_global_alloc(alloc_id) {
+        Some(GlobalAlloc::Memory(mem)) => {
+            let alloc = mem.inner();
+            let total = alloc.len();
+            let start = offset.min(total);
+            let end = len.map_or(total, |l| start.saturating_add(l).min(total));
+            h.write_u8(1);
+            let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(start..end);
+            h.write_u64(bytes.len() as u64);
+            for &b in bytes {
+                h.write_u8(b);
+            }
+        }
+        Some(GlobalAlloc::Static(did)) => {
+            h.write_u8(2);
+            h.write_str(&canonical_path(tcx, did));
+        }
+        Some(GlobalAlloc::Function { instance }) => {
+            h.write_u8(3);
+            h.write_str(&canonical_path(tcx, instance.def_id()));
+        }
+        Some(GlobalAlloc::VTable(ty, preds)) => {
+            h.write_u8(4);
+            h.write_str(&format!("{ty}:{preds:?}"));
+        }
+        Some(GlobalAlloc::TypeId { ty }) => {
+            h.write_u8(5);
+            h.write_str(&format!("{ty}"));
+        }
+        None => {
+            h.write_u8(0);
+        }
+    }
+}
+
+fn hash_operand<'tcx>(tcx: TyCtxt<'tcx>, op: &Operand<'tcx>, h: &mut Hasher128) {
     match op {
         Operand::Copy(p) => {
             h.write_u8(1);
@@ -365,15 +402,52 @@ fn hash_operand(op: &Operand<'_>, h: &mut Hasher128) {
         }
         Operand::Constant(c) => {
             h.write_u8(3);
-            h.write_str(&format!("{}", c.ty()));
-            if let Const::Val(ConstValue::Scalar(s), _) = c.const_
-                && let Ok(si) = s.try_to_scalar_int()
-            {
-                let bits = si.to_bits(si.size());
-                h.write_u64(bits as u64);
-                h.write_u64((bits >> 64) as u64);
-            } else {
-                h.write_str(&format!("{:?}", c.const_));
+            let ty_str = format!("{}", c.ty());
+            h.write_str(&ty_str);
+            if ty_str.contains("panic::Location") {
+                h.write_str("panic_location");
+                return;
+            }
+            match c.const_ {
+                Const::Val(ConstValue::Scalar(s), _) => {
+                    if let Ok(si) = s.try_to_scalar_int() {
+                        h.write_u8(10);
+                        let bits = si.to_bits(si.size());
+                        h.write_u64(bits as u64);
+                        h.write_u64((bits >> 64) as u64);
+                    } else {
+                        let ptr = s.to_pointer(&tcx);
+                        let (prov, offset) = ptr.into_raw_parts();
+                        if let Some(prov) = prov {
+                            h.write_u8(11);
+                            hash_global_alloc(tcx, prov.alloc_id(), offset.bytes_usize(), None, h);
+                        } else {
+                            h.write_u8(12);
+                            h.write_u64(offset.bytes());
+                        }
+                    }
+                }
+                Const::Val(ConstValue::ZeroSized, _) => {
+                    h.write_u8(20);
+                }
+                Const::Val(ConstValue::Slice { alloc_id, meta }, _) => {
+                    h.write_u8(21);
+                    h.write_u64(meta);
+                    hash_global_alloc(tcx, alloc_id, 0, Some(meta as usize), h);
+                }
+                Const::Val(ConstValue::Indirect { alloc_id, offset }, _) => {
+                    h.write_u8(22);
+                    h.write_u64(offset.bytes());
+                    hash_global_alloc(tcx, alloc_id, offset.bytes_usize(), None, h);
+                }
+                Const::Unevaluated(uv, _) => {
+                    h.write_u8(23);
+                    h.write_str(&canonical_path(tcx, uv.def));
+                }
+                _ => {
+                    h.write_u8(29);
+                    h.write_str(&format!("{:?}", c.const_));
+                }
             }
         }
         Operand::RuntimeChecks(rc) => {

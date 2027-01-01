@@ -362,6 +362,8 @@ fn classify_call<'tcx>(
             }
             // Check local trait methods / virtual dispatch BEFORE recording a local edge,
             // because a trait method declaration has a LocalDefId with no impl body.
+            let mut target_did = did;
+            let mut is_resolved_ext = false;
             if let Ok(Some(inst)) = ty::Instance::try_resolve(tcx, typing_env, did, args) {
                 if let ty::InstanceKind::Virtual(..) = inst.def {
                     record(
@@ -381,35 +383,53 @@ fn classify_call<'tcx>(
                     callees.insert(lid.local_def_index);
                     return;
                 }
+                target_did = inst.def_id();
+                is_resolved_ext = true;
             }
-            if did.as_local().is_some() {
+            if !is_resolved_ext && target_did.as_local().is_some() {
                 // Trait method or unmonomorphized generic method call.
-                if tcx.trait_of_assoc(did).is_some()
+                if tcx.trait_of_assoc(target_did).is_some()
                     || args
                         .types()
                         .any(|t| matches!(t.kind(), ty::Dynamic(..) | ty::Param(..)))
                 {
                     record(
                         Caps::UNKNOWN,
-                        format!("virtual/generic trait call `{}`", tcx.def_path_str(did)),
+                        format!("virtual/generic trait call `{}`", tcx.def_path_str(target_did)),
                     );
-                } else if let Some(local_id) = did.as_local() {
+                } else if let Some(local_id) = target_did.as_local() {
                     callees.insert(local_id.local_def_index);
                 }
                 return;
             }
+            // Also check `unsafe fn` on the resolved external impl if it differs from `did`.
+            if is_resolved_ext && target_did != did {
+                let inst_sig = tcx.fn_sig(target_did).instantiate_identity();
+                if inst_sig.skip_norm_wip().safety().is_unsafe() {
+                    record(
+                        Caps::UNSAFE,
+                        format!("unsafe call `{}`", tcx.def_path_str(target_did)),
+                    );
+                }
+            }
+            let is_unresolved_trait_method =
+                !is_resolved_ext && tcx.trait_of_assoc(target_did).is_some();
             // Classify external callee using full canonical def-path (including module path).
-            let crate_name = tcx.crate_name(did.krate);
+            let crate_name = tcx.crate_name(target_did.krate);
             let canonical_path = format!(
                 "{}{}",
                 crate_name,
-                tcx.def_path(did).to_string_no_crate_verbose()
+                tcx.def_path(target_did).to_string_no_crate_verbose()
             );
-            let display_path = tcx.def_path_str(did);
+            let display_path = tcx.def_path_str(target_did);
             if let Some(cap) = classify_std_path(crate_name.as_str(), &canonical_path) {
                 record(cap, display_path);
-            } else if is_pure_core_path(crate_name.as_str(), &canonical_path) {
-                // Allowlisted pure core helper: zero capabilities.
+            } else if is_pure_stdlib_path(
+                crate_name.as_str(),
+                &canonical_path,
+                is_unresolved_trait_method,
+            ) {
+                // Allowlisted pure core/alloc helper: zero capabilities.
             } else if args
                 .types()
                 .any(|t| matches!(t.kind(), ty::Dynamic(..) | ty::Param(..)))
@@ -457,11 +477,11 @@ fn classify_std_path(krate: &str, path: &str) -> Option<Caps> {
     }
 }
 
-fn is_pure_core_path(krate: &str, path: &str) -> bool {
-    if krate != "core" {
+fn is_pure_stdlib_path(krate: &str, path: &str, is_unresolved_trait_method: bool) -> bool {
+    if is_unresolved_trait_method {
         return false;
     }
-    const PURE_PREFIXES: &[&str] = &[
+    const PURE_CORE_PREFIXES: &[&str] = &[
         "core::num::",
         "core::cmp::",
         "core::option::",
@@ -469,27 +489,72 @@ fn is_pure_core_path(krate: &str, path: &str) -> bool {
         "core::ops::",
         "core::convert::",
         "core::slice::",
+        "core::str::",
+        "core::char::",
+        "core::iter::",
+        "core::fmt::",
+        "core::ascii::",
+        "core::borrow::",
+        "core::cell::",
+        "core::sync::atomic::",
+        "core::hint::",
         "core::mem::size_of",
         "core::mem::align_of",
+        "core::mem::replace",
+        "core::mem::swap",
+        "core::mem::take",
+        "core::mem::drop",
         "core::panicking::",
-        "core::hint::black_box",
         "core::marker::",
         "core::clone::",
         "core::default::",
         "core::array::",
     ];
-    PURE_PREFIXES.iter().any(|p| path.starts_with(p))
+    // NOTE: `std::collections::HashMap`/`HashSet` are intentionally excluded because
+    // `RandomState` draws OS randomness.
+    const PURE_ALLOC_PREFIXES: &[&str] = &[
+        "alloc::vec::",
+        "alloc::string::",
+        "alloc::slice::",
+        "alloc::str::",
+        "alloc::boxed::",
+        "alloc::borrow::",
+        "alloc::fmt::",
+        "alloc::collections::btree_map::",
+        "alloc::collections::btree_set::",
+        "alloc::collections::vec_deque::",
+        "alloc::collections::binary_heap::",
+        "alloc::alloc::handle_alloc_error",
+    ];
+    match krate {
+        "core" => PURE_CORE_PREFIXES.iter().any(|p| path.starts_with(p)),
+        "alloc" => PURE_ALLOC_PREFIXES.iter().any(|p| path.starts_with(p)),
+        _ => false,
+    }
 }
 
 fn is_pure_drop_type(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
     let krate = tcx.crate_name(adt_did.krate);
     let path = format!("{}{}", krate, tcx.def_path(adt_did).to_string_no_crate_verbose());
-    matches!(krate.as_str(), "alloc" | "core")
-        && (path.starts_with("alloc::vec::Vec")
-            || path.starts_with("alloc::string::String")
-            || path.starts_with("alloc::boxed::Box")
-            || path.starts_with("core::option::Option")
-            || path.starts_with("core::result::Result"))
+    match krate.as_str() {
+        "alloc" => {
+            path.starts_with("alloc::vec::Vec")
+                || path.starts_with("alloc::string::String")
+                || path.starts_with("alloc::boxed::Box")
+                || path.starts_with("alloc::borrow::Cow")
+                || path.starts_with("alloc::collections::btree_map::BTreeMap")
+                || path.starts_with("alloc::collections::btree_set::BTreeSet")
+                || path.starts_with("alloc::collections::vec_deque::VecDeque")
+                || path.starts_with("alloc::collections::binary_heap::BinaryHeap")
+        }
+        "core" => {
+            path.starts_with("core::option::Option")
+                || path.starts_with("core::result::Result")
+                || path.starts_with("core::cell::Cell")
+                || path.starts_with("core::cell::RefCell")
+        }
+        _ => false,
+    }
 }
 
 fn find_local_drop_fn(tcx: TyCtxt<'_>, adt_did: DefId) -> Option<LocalDefId> {
