@@ -80,15 +80,18 @@ pub fn verify_and_elide<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     let elide = tcx.sess.opts.unstable_opts.elide_proven_checks;
 
     // Collect symbolic parameter definitions.
-    let mut param_meta: BTreeMap<Local, (String, IntSort, bool)> = BTreeMap::new();
+    let mut param_meta: BTreeMap<Local, (String, IntSort, bool, bool)> = BTreeMap::new();
     for arg_i in 1..=body.arg_count {
         let local = Local::from_usize(arg_i);
         let ty = body.local_decls[local].ty;
         let name = format!("arg{arg_i}");
-        if let Some(sort) = ty_int_sort(ty, ptr_bits) {
-            param_meta.insert(local, (name, sort, false));
+        if let Some((sort, is_nonzero)) = ty_int_sort_with_nonzero(tcx, ty, ptr_bits) {
+            param_meta.insert(local, (name, sort, false, is_nonzero));
         } else if is_slice_ref(ty) {
-            param_meta.insert(local, (format!("{name}_len"), IntSort::Unsigned(ptr_bits), true));
+            param_meta.insert(
+                local,
+                (format!("{name}_len"), IntSort::Unsigned(ptr_bits), true, false),
+            );
         }
     }
 
@@ -131,19 +134,24 @@ pub fn verify_and_elide<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         let mut env: FxHashMap<Local, SymVal> = FxHashMap::default();
         let mut param_vars: Vec<(String, TermId, IntSort)> = Vec::new();
 
-        for (&local, (name, sort, is_slice)) in &param_meta {
+        let mut assumptions: Vec<TermId> = Vec::new();
+        for (&local, (name, sort, is_slice, is_nonzero)) in &param_meta {
             let bv = tm.sorts.bitvec(sort.bits());
             let var = tm.mk_var(name, bv);
             if *is_slice {
                 env.insert(local, SymVal::SliceLen(var, sort.bits()));
             } else {
                 env.insert(local, SymVal::Int(var, *sort));
+                if *is_nonzero {
+                    let zero = tm.mk_bitvec(0u64, sort.bits());
+                    let eq = tm.mk_eq(var, zero);
+                    assumptions.push(tm.mk_not(eq));
+                }
             }
             param_vars.push((name.clone(), var, *sort));
         }
 
         // Encode all `#[requires(...)]` closures as assumed preconditions.
-        let mut assumptions: Vec<TermId> = Vec::new();
         let mut req_ok = true;
         for (closure_did, captures) in &contracts.requires_closures {
                 match encode_contract_closure(
@@ -318,15 +326,56 @@ pub fn verify_and_elide<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
                         }
                     }
                 }
-                TerminatorKind::Call { func, .. } => {
-                    // Calls to contract intrinsics are handled above; other calls
-                    // make downstream state conservatively unknown.
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } => {
+                    // Calls to contract intrinsics are handled above; recognize
+                    // `NonZero::<T>::get` and `<[T]>::len` as exact transparent ops.
                     let is_contract_call = matches!(
                         callee_def_id(func),
-                        Some(did)
-                            if is_contract_fn(tcx, did)
+                        Some(did) if is_contract_fn(tcx, did)
                     );
-                    if !is_contract_call {
+                    if is_contract_call {
+                        // handled above
+                    } else if is_nonzero_get_call(tcx, func) {
+                        if let Some(arg0) = args.first()
+                            && let Ok(val) = eval_operand(
+                                tcx,
+                                typing_env,
+                                body,
+                                ptr_bits,
+                                &arg0.node,
+                                &env,
+                                &mut tm,
+                            )
+                        {
+                            env.insert(destination.local, val);
+                        } else {
+                            path_supported = false;
+                        }
+                    } else if is_slice_len_call(tcx, func) {
+                        if let Some(arg0) = args.first()
+                            && let Ok(SymVal::SliceLen(len_t, bits)) = eval_operand(
+                                tcx,
+                                typing_env,
+                                body,
+                                ptr_bits,
+                                &arg0.node,
+                                &env,
+                                &mut tm,
+                            )
+                        {
+                            env.insert(
+                                destination.local,
+                                SymVal::Int(len_t, IntSort::Unsigned(bits)),
+                            );
+                        } else {
+                            path_supported = false;
+                        }
+                    } else {
                         path_supported = false;
                     }
                 }
@@ -727,8 +776,25 @@ fn encode_contract_closure<'tcx>(
 
             let term = &bb_data.terminator;
             if let TerminatorKind::Call { func, .. } = &term.kind {
-                // Allow `<[T]>::len` inside contract closures if not already lowered.
-                if is_slice_len_call(tcx, func) {
+                // Allow `<[T]>::len` and `NonZero::<T>::get` inside contract closures.
+                if is_nonzero_get_call(tcx, func) {
+                    if let TerminatorKind::Call {
+                        args, destination, ..
+                    } = &term.kind
+                        && let Some(arg0) = args.first()
+                        && let Ok(val) = eval_operand(
+                            tcx,
+                            typing_env,
+                            &cbody,
+                            ptr_bits,
+                            &arg0.node,
+                            &local_env,
+                            tm,
+                        )
+                    {
+                        local_env.insert(destination.local, val);
+                    }
+                } else if is_slice_len_call(tcx, func) {
                     if let TerminatorKind::Call {
                         args, destination, ..
                     } = &term.kind
@@ -867,6 +933,24 @@ fn eval_rvalue<'tcx>(
             };
             Ok(SymVal::Int(term, dst_sort))
         }
+        Rvalue::Aggregate(kind, ops) => {
+            if let AggregateKind::Adt(did, _, _, _, _) = **kind
+                && ops.len() == 1
+                && (is_wrapping_adt(tcx, did) || is_nonzero_adt(tcx, did))
+            {
+                eval_operand(
+                    tcx,
+                    typing_env,
+                    body,
+                    ptr_bits,
+                    &ops[rustc_abi::FieldIdx::from_usize(0)],
+                    env,
+                    tm,
+                )
+            } else {
+                Err("unsupported aggregate".to_string())
+            }
+        }
         Rvalue::BinaryOp(op, ops) => {
             let lhs = eval_operand(tcx, typing_env, body, ptr_bits, &ops.0, env, tm)?;
             let rhs = eval_operand(tcx, typing_env, body, ptr_bits, &ops.1, env, tm)?;
@@ -897,13 +981,78 @@ fn eval_binop(
             }
             _ => Err("unsupported bool binop".to_string()),
         },
-        (SymVal::Int(a, sa), SymVal::Int(b, _sb)) => {
+        (SymVal::Int(a, sa), SymVal::Int(b, sb)) => {
             let bits = sa.bits();
             let signed = sa.is_signed();
+            let align_rhs = |tm: &mut TermManager| -> Result<TermId, String> {
+                match sb.bits().cmp(&bits) {
+                    std::cmp::Ordering::Equal => Ok(b),
+                    std::cmp::Ordering::Less => bv_extend(tm, b, sb.bits(), bits, sb.is_signed()),
+                    std::cmp::Ordering::Greater => Ok(tm.mk_bv_extract(bits - 1, 0, b)),
+                }
+            };
             match op {
                 BinOp::Add => Ok(SymVal::Int(tm.mk_bv_add(a, b), sa)),
                 BinOp::Sub => Ok(SymVal::Int(tm.mk_bv_sub(a, b), sa)),
                 BinOp::Mul => Ok(SymVal::Int(tm.mk_bv_mul(a, b), sa)),
+                BinOp::Div => Ok(SymVal::Int(
+                    if signed {
+                        tm.mk_bv_sdiv(a, b)
+                    } else {
+                        tm.mk_bv_udiv(a, b)
+                    },
+                    sa,
+                )),
+                BinOp::Rem => Ok(SymVal::Int(
+                    if signed {
+                        tm.mk_bv_srem(a, b)
+                    } else {
+                        tm.mk_bv_urem(a, b)
+                    },
+                    sa,
+                )),
+                BinOp::Shl => {
+                    let rhs = align_rhs(tm)?;
+                    let shift = if bits.is_power_of_two() {
+                        let mask = tm.mk_bitvec(u64::from(bits - 1), bits);
+                        tm.mk_bv_and(rhs, mask)
+                    } else {
+                        rhs
+                    };
+                    Ok(SymVal::Int(tm.mk_bv_shl(a, shift), sa))
+                }
+                BinOp::ShlUnchecked => {
+                    let rhs = align_rhs(tm)?;
+                    Ok(SymVal::Int(tm.mk_bv_shl(a, rhs), sa))
+                }
+                BinOp::Shr => {
+                    let rhs = align_rhs(tm)?;
+                    let shift = if bits.is_power_of_two() {
+                        let mask = tm.mk_bitvec(u64::from(bits - 1), bits);
+                        tm.mk_bv_and(rhs, mask)
+                    } else {
+                        rhs
+                    };
+                    Ok(SymVal::Int(
+                        if signed {
+                            tm.mk_bv_ashr(a, shift)
+                        } else {
+                            tm.mk_bv_lshr(a, shift)
+                        },
+                        sa,
+                    ))
+                }
+                BinOp::ShrUnchecked => {
+                    let rhs = align_rhs(tm)?;
+                    Ok(SymVal::Int(
+                        if signed {
+                            tm.mk_bv_ashr(a, rhs)
+                        } else {
+                            tm.mk_bv_lshr(a, rhs)
+                        },
+                        sa,
+                    ))
+                }
                 BinOp::BitAnd => Ok(SymVal::Int(tm.mk_bv_and(a, b), sa)),
                 BinOp::BitOr => Ok(SymVal::Int(tm.mk_bv_or(a, b), sa)),
                 BinOp::BitXor => Ok(SymVal::Int(tm.mk_bv_xor(a, b), sa)),
@@ -1046,6 +1195,11 @@ fn eval_place<'tcx>(
                 _ => Err("bad tuple field".to_string()),
             };
         }
+        if let SymVal::Int(..) = base
+            && f_idx.as_usize() == 0
+        {
+            return Ok(base);
+        }
     }
     Err("unsupported projection".to_string())
 }
@@ -1157,6 +1311,52 @@ fn mk_or_all(tm: &mut TermManager, mut terms: Vec<TermId>) -> TermId {
         1 => terms.pop().unwrap(),
         _ => tm.mk_or(terms),
     }
+}
+
+fn is_wrapping_adt(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    let krate = tcx.crate_name(did.krate);
+    krate.as_str() == "core"
+        && tcx
+            .def_path(did)
+            .to_string_no_crate_verbose()
+            .ends_with("::Wrapping")
+}
+
+fn is_nonzero_adt(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    let krate = tcx.crate_name(did.krate);
+    krate.as_str() == "core"
+        && tcx
+            .def_path(did)
+            .to_string_no_crate_verbose()
+            .ends_with("::NonZero")
+}
+
+fn ty_int_sort_with_nonzero(tcx: TyCtxt<'_>, ty: Ty<'_>, ptr_bits: u32) -> Option<(IntSort, bool)> {
+    if let Some(s) = ty_int_sort(ty, ptr_bits) {
+        return Some((s, false));
+    }
+    if let ty::Adt(adt_def, args) = ty.kind() {
+        if is_wrapping_adt(tcx, adt_def.did())
+            && let Some(inner) = args.types().next()
+        {
+            return ty_int_sort(inner, ptr_bits).map(|s| (s, false));
+        }
+        if is_nonzero_adt(tcx, adt_def.did())
+            && let Some(inner) = args.types().next()
+        {
+            return ty_int_sort(inner, ptr_bits).map(|s| (s, true));
+        }
+    }
+    None
+}
+
+fn is_nonzero_get_call(tcx: TyCtxt<'_>, func: &Operand<'_>) -> bool {
+    let Some(did) = callee_def_id(func) else {
+        return false;
+    };
+    let krate = tcx.crate_name(did.krate);
+    let path = tcx.def_path(did).to_string_no_crate_verbose();
+    krate.as_str() == "core" && path.contains("nonzero") && path.ends_with("::get")
 }
 
 fn ty_int_sort(ty: Ty<'_>, ptr_bits: u32) -> Option<IntSort> {
